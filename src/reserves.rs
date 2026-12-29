@@ -19,7 +19,9 @@
 //! https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki
 
 use bdk_wallet::bitcoin::blockdata::opcodes;
-use bdk_wallet::bitcoin::blockdata::script::{Builder, Script, ScriptBuf};
+use bdk_wallet::bitcoin::blockdata::script::{
+    Builder, Script, ScriptBuf, witness_version::WitnessVersion,
+};
 use bdk_wallet::bitcoin::blockdata::transaction::{OutPoint, TxIn, TxOut};
 use bdk_wallet::bitcoin::consensus::encode::serialize;
 use bdk_wallet::bitcoin::hash_types::Txid;
@@ -259,6 +261,29 @@ pub fn verify_proof(
         .find(|(_i, inp)| !outpoints.iter().any(|op| op.0 == inp.previous_output))
     {
         return Err(ProofError::NonSpendableInput(i));
+    }
+
+    // The consensus check below lacks the spent outputs required to validate Taproot.
+    if let Some(i) = tx.input.iter().enumerate().skip(1).find_map(|(i, inp)| {
+        let (_, txout) = outpoints
+            .iter()
+            .find(|(outpoint, _)| outpoint == &inp.previous_output)?;
+
+        let witness_version = txout.script_pubkey.witness_version().or_else(|| {
+            psbt.inputs[i]
+                .redeem_script
+                .as_ref()
+                .and_then(|script| script.witness_version())
+        });
+
+        witness_version
+            .is_some_and(|version| version >= WitnessVersion::V1)
+            .then_some(i)
+    }) {
+        return Err(ProofError::SignatureValidation(
+            i,
+            "unsupported witness version".into(),
+        ));
     }
 
     // verify that the inputs are signed, except the challenge
