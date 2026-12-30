@@ -19,7 +19,9 @@
 //! https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki
 
 use bdk_wallet::bitcoin::blockdata::opcodes;
-use bdk_wallet::bitcoin::blockdata::script::{Builder, Script, ScriptBuf};
+use bdk_wallet::bitcoin::blockdata::script::{
+    Builder, Instruction, Script, ScriptBuf, witness_version::WitnessVersion,
+};
 use bdk_wallet::bitcoin::blockdata::transaction::{OutPoint, TxIn, TxOut};
 use bdk_wallet::bitcoin::consensus::encode::serialize;
 use bdk_wallet::bitcoin::hash_types::Txid;
@@ -259,6 +261,45 @@ pub fn verify_proof(
         .find(|(_i, inp)| !outpoints.iter().any(|op| op.0 == inp.previous_output))
     {
         return Err(ProofError::NonSpendableInput(i));
+    }
+
+    // The consensus check below lacks the spent outputs required to validate Taproot.
+    if let Some(i) = tx.input.iter().enumerate().skip(1).find_map(|(i, tx_in)| {
+        let (_, txout) = outpoints
+            .iter()
+            .find(|(outpoint, _)| outpoint == &tx_in.previous_output)?;
+
+        let script_sig_witness_version = if txout.script_pubkey.is_p2sh() {
+            tx_in
+                .script_sig
+                .instructions()
+                .last()
+                .and_then(|instruction| match instruction.ok()? {
+                    Instruction::PushBytes(push_bytes) => {
+                        Script::from_bytes(push_bytes.as_bytes()).witness_version()
+                    }
+                    Instruction::Op(_) => None,
+                })
+        } else {
+            None
+        };
+        [
+            txout.script_pubkey.witness_version(),
+            psbt.inputs[i]
+                .redeem_script
+                .as_ref()
+                .and_then(|script| script.witness_version()),
+            script_sig_witness_version,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|version| version >= WitnessVersion::V1)
+        .then_some(i)
+    }) {
+        return Err(ProofError::SignatureValidation(
+            i,
+            "unsupported witness version".into(),
+        ));
     }
 
     // verify that the inputs are signed, except the challenge
