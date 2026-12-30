@@ -12,6 +12,7 @@ enum MultisigType {
     Wsh,
     ShWsh,
     P2sh,
+    Taproot,
 }
 
 fn construct_multisig_wallet(
@@ -23,24 +24,30 @@ fn construct_multisig_wallet(
     let pub_derived = signer.public_key(&secp);
 
     let (prefix, postfix) = match script_type {
-        MultisigType::Wsh => ("wsh(", ")"),
-        MultisigType::ShWsh => ("sh(wsh(", "))"),
-        MultisigType::P2sh => ("sh(", ")"),
+        MultisigType::Wsh => ("wsh(multi(2,", "))"),
+        MultisigType::ShWsh => ("sh(wsh(multi(2,", ")))"),
+        MultisigType::P2sh => ("sh(multi(2,", "))"),
+        MultisigType::Taproot => (
+            "tr(50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0,multi_a(2,",
+            "))",
+        ),
     };
-    let prefix = prefix.to_string() + "multi(2,";
-    let postfix = postfix.to_string() + ")";
-    let desc = pubkeys.iter().enumerate().fold(prefix, |acc, (i, pubkey)| {
-        let mut desc = acc;
-        if i != 0 {
-            desc += ",";
-        }
-        if *pubkey == pub_derived {
-            desc += &signer.to_wif();
-        } else {
-            desc += &pubkey.to_string();
-        }
-        desc
-    }) + &postfix;
+    let desc = pubkeys
+        .iter()
+        .enumerate()
+        .fold(prefix.to_string(), |acc, (i, pubkey)| {
+            let mut desc = acc;
+            if i != 0 {
+                desc += ",";
+            }
+            if *pubkey == pub_derived {
+                desc += &signer.to_wif();
+            } else {
+                desc += &pubkey.to_string();
+            }
+            desc
+        })
+        + postfix;
 
     let wallet = Wallet::create_single(desc)
         .network(Network::Regtest)
@@ -50,16 +57,18 @@ fn construct_multisig_wallet(
 }
 
 #[rstest]
-#[case::wsh(
+#[case::p2wsh_multisig(
     MultisigType::Wsh,
-    "bcrt1qnmhmxkaqqz4lrruhew5mk6zqr0ezstn3stj6c3r2my6hgkescm0s9g276e", (0, 1)
+    Some("bcrt1qnmhmxkaqqz4lrruhew5mk6zqr0ezstn3stj6c3r2my6hgkescm0s9g276e"),
+    (0, 0, 1)
 )]
-#[case::shwsh(MultisigType::ShWsh, "2NDTiUegP4NwKMnxXm6KdCL1B1WHamhZHC1", (1, 1))]
-#[case::p2sh(MultisigType::P2sh, "2N7yrzYXgQzNQQuHNTjcP3iwpzFVsqe6non", (1, 0))]
+#[case::p2sh_p2wsh_multisig(MultisigType::ShWsh, Some("2NDTiUegP4NwKMnxXm6KdCL1B1WHamhZHC1"), (0, 1, 1))]
+#[case::p2sh_multisig(MultisigType::P2sh, Some("2N7yrzYXgQzNQQuHNTjcP3iwpzFVsqe6non"), (0, 1, 0))]
+#[case::p2tr_tapscript_multisig(MultisigType::Taproot, None, (0, 0, 1))]
 fn test_proof_multisig(
     #[case] script_type: MultisigType,
-    #[case] expected_address: &'static str,
-    #[case] count_mult: (u32, usize),
+    #[case] expected_address: Option<&'static str>,
+    #[case] expected_spend_input_signature_counts: (usize, usize, usize),
 ) -> Result<(), ProofError> {
     let signer1 =
         PrivateKey::from_wif("cQCi6JdidZN5HeiHhjE7zZAJ1XJrZbj6MmpVPx8Ri3Kc8UjPgfbn").unwrap();
@@ -80,14 +89,17 @@ fn test_proof_multisig(
     let mut wallet2 = construct_multisig_wallet(&signer3, &pubkeys, &script_type)?;
     let mut wallets = [&mut wallet0, &mut wallet1, &mut wallet2];
 
-    wallets
+    let addresses = wallets
         .iter_mut()
-        .enumerate()
-        .for_each(|(i, &mut ref mut wallet)| {
-            let addr = wallet
+        .map(|wallet| {
+            wallet
                 .reveal_next_address(KeychainKind::External)
                 .address
-                .to_string();
+                .to_string()
+        })
+        .collect::<Vec<_>>();
+    for (i, addr) in addresses.iter().enumerate() {
+        if let Some(expected_address) = expected_address {
             assert!(
                 addr == expected_address,
                 "Wallet {} address is {} instead of {}",
@@ -95,7 +107,16 @@ fn test_proof_multisig(
                 addr,
                 expected_address
             );
-        });
+        } else {
+            assert!(
+                addr.starts_with("bcrt1p"),
+                "Wallet {} address {} is not a regtest Taproot address",
+                i,
+                addr
+            );
+            assert_eq!(addr, &addresses[0], "Wallet {} address differs", i);
+        }
+    }
 
     let regtestenv = RegTestEnv::new();
     regtestenv.generate(&mut wallets);
@@ -123,7 +144,7 @@ fn test_proof_multisig(
     let count_signatures = |psbt: &Psbt| {
         psbt.inputs.iter().fold((0usize, 0, 0), |acc, i| {
             (
-                acc.0 + i.partial_sigs.len(),
+                acc.0 + i.partial_sigs.len() + i.tap_script_sigs.len(),
                 acc.1 + usize::from(i.final_script_sig.is_some()),
                 acc.2 + usize::from(i.final_script_witness.is_some()),
             )
@@ -142,26 +163,22 @@ fn test_proof_multisig(
 
     #[allow(deprecated)]
     let finalized = wallets[1].sign(&mut psbt, signopts.clone())?;
-    assert_eq!(
-        count_signatures(&psbt),
-        (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)
+    let expected_signature_counts = (
+        (num_inp - 1) * expected_spend_input_signature_counts.0,
+        1 + (num_inp - 1) * expected_spend_input_signature_counts.1,
+        (num_inp - 1) * expected_spend_input_signature_counts.2,
     );
+    assert_eq!(count_signatures(&psbt), expected_signature_counts);
     assert!(finalized);
 
     // 2 signatures are enough. Just checking what happens...
     #[allow(deprecated)]
     let finalized = wallets[2].sign(&mut psbt, signopts.clone())?;
-    assert_eq!(
-        count_signatures(&psbt),
-        (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)
-    );
+    assert_eq!(count_signatures(&psbt), expected_signature_counts);
     assert!(finalized);
 
     let finalized = wallets[0].finalize_psbt(&mut psbt, signopts)?;
-    assert_eq!(
-        count_signatures(&psbt),
-        (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)
-    );
+    assert_eq!(count_signatures(&psbt), expected_signature_counts);
     assert!(finalized);
 
     let spendable = wallets[0].verify_proof(&psbt, message, None)?;

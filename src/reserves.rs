@@ -19,14 +19,16 @@
 //! https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki
 
 use bdk_wallet::bitcoin::blockdata::opcodes;
-use bdk_wallet::bitcoin::blockdata::script::{Builder, Script, ScriptBuf};
+use bdk_wallet::bitcoin::blockdata::script::{
+    Builder, Instruction, Script, ScriptBuf, witness_version::WitnessVersion,
+};
 use bdk_wallet::bitcoin::blockdata::transaction::{OutPoint, TxIn, TxOut};
 use bdk_wallet::bitcoin::consensus::encode::serialize;
 use bdk_wallet::bitcoin::hash_types::Txid;
 use bdk_wallet::bitcoin::hashes::{Hash, hash160, sha256d};
 use bdk_wallet::bitcoin::psbt::ExtractTxError;
 use bdk_wallet::bitcoin::psbt::{Input, Psbt};
-use bdk_wallet::bitcoin::sighash::EcdsaSighashType;
+use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, TapSighashType};
 use bdk_wallet::bitcoin::{Amount, PubkeyHash, Sequence};
 use bdk_wallet::chain::ChainPosition;
 use bdk_wallet::{AddForeignUtxoError, TxOrdering, Wallet};
@@ -132,10 +134,7 @@ impl ProofOfReserves for Wallet {
         }
         let challenge_txin = challenge_txin(message);
         let challenge_psbt_inp = Input {
-            witness_utxo: Some(TxOut {
-                value: Amount::from_sat(0),
-                script_pubkey: Builder::new().push_opcode(opcodes::OP_TRUE).into_script(),
-            }),
+            witness_utxo: Some(challenge_txout()),
             final_script_sig: Some(Script::new().into()), /* "finalize" the input with an empty scriptSig */
             ..Default::default()
         };
@@ -261,6 +260,41 @@ pub fn verify_proof(
         return Err(ProofError::NonSpendableInput(i));
     }
 
+    // check for unsupported script types
+    if let Some(i) = tx.input.iter().enumerate().skip(1).find_map(|(i, inp)| {
+        let (_, txout) = outpoints
+            .iter()
+            .find(|(outpoint, _)| outpoint == &inp.previous_output)?;
+
+        let is_unsupported_witness_program = |script: &Script| {
+            script
+                .witness_version()
+                .is_some_and(|version| version >= WitnessVersion::V1 && !script.is_p2tr())
+        };
+        (is_unsupported_witness_program(&txout.script_pubkey)
+            || psbt.inputs[i]
+                .redeem_script
+                .as_ref()
+                .is_some_and(|script| is_unsupported_witness_program(script))
+            || inp
+                .script_sig
+                .instructions()
+                .last()
+                .and_then(Result::ok)
+                .is_some_and(|instruction| match instruction {
+                    Instruction::PushBytes(bytes) => is_unsupported_witness_program(
+                        ScriptBuf::from_bytes(bytes.as_bytes().to_vec()).as_script(),
+                    ),
+                    Instruction::Op(_) => false,
+                }))
+        .then_some(i)
+    }) {
+        return Err(ProofError::SignatureValidation(
+            i,
+            "unsupported witness version".into(),
+        ));
+    }
+
     // verify that the inputs are signed, except the challenge
     if let Some((i, _inp)) = psbt
         .inputs
@@ -274,7 +308,10 @@ pub fn verify_proof(
 
     // Verify the SIGHASH
     if let Some((i, _psbt_in)) = psbt.inputs.iter().enumerate().find(|(_i, psbt_in)| {
-        psbt_in.sighash_type.is_some() && psbt_in.sighash_type != Some(EcdsaSighashType::All.into())
+        psbt_in.sighash_type.is_some_and(|sighash_type| {
+            sighash_type != EcdsaSighashType::All.into()
+                && sighash_type != TapSighashType::Default.into()
+        })
     }) {
         return Err(ProofError::UnsupportedSighashType(i));
     }
@@ -305,41 +342,37 @@ pub fn verify_proof(
         return Err(ProofError::InvalidOutput);
     }
 
+    let mut spent_txouts = vec![challenge_txout()];
+    for (i, txin) in tx.input.iter().enumerate().skip(1) {
+        let txout = outpoints
+            .iter()
+            .find(|(outpoint, _)| outpoint == &txin.previous_output)
+            .map(|(_, txout)| txout.clone())
+            .ok_or(ProofError::OutpointNotFound(i))?;
+        spent_txouts.push(txout);
+    }
+
+    let spent_outputs = spent_txouts
+        .iter()
+        .map(|txout| bitcoinconsensus::Utxo {
+            script_pubkey: txout.script_pubkey.as_bytes().as_ptr(),
+            script_pubkey_len: txout.script_pubkey.len() as u32,
+            value: txout.value.to_sat() as i64,
+        })
+        .collect::<Vec<_>>();
+
     let serialized_tx = serialize(&tx);
 
     // Verify other inputs against prevouts.
-    if let Some((i, res)) = tx
-        .input
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, tx_in)| {
-            if let Some(op) = outpoints.iter().find(|op| op.0 == tx_in.previous_output) {
-                (i, Ok(op.1.clone()))
-            } else {
-                (i, Err(ProofError::OutpointNotFound(i)))
-            }
-        })
-        .map(|(i, res)| match res {
-            Ok(txout) => (
-                i,
-                bitcoinconsensus::verify(
-                    txout.script_pubkey.to_bytes().as_slice(),
-                    txout.value.to_sat(),
-                    &serialized_tx,
-                    None,
-                    i,
-                )
-                .map_err(|e| ProofError::SignatureValidation(i, format!("{:?}", e))),
-            ),
-            Err(err) => (i, Err(err)),
-        })
-        .find(|(_i, res)| res.is_err())
-    {
-        return Err(ProofError::SignatureValidation(
+    for (i, txout) in spent_txouts.iter().enumerate().skip(1) {
+        bitcoinconsensus::verify(
+            txout.script_pubkey.as_bytes(),
+            txout.value.to_sat(),
+            &serialized_tx,
+            Some(&spent_outputs),
             i,
-            format!("{:?}", res.err().unwrap()),
-        ));
+        )
+        .map_err(|e| ProofError::SignatureValidation(i, format!("{:?}", e)))?;
     }
 
     Ok(sum)
@@ -353,6 +386,13 @@ fn challenge_txin(message: &str) -> TxIn {
         previous_output: OutPoint::new(Txid::from_raw_hash(message), 0),
         sequence: Sequence(0xFFFFFFFF),
         ..Default::default()
+    }
+}
+
+fn challenge_txout() -> TxOut {
+    TxOut {
+        value: Amount::from_sat(0),
+        script_pubkey: Builder::new().push_opcode(opcodes::OP_TRUE).into_script(),
     }
 }
 
