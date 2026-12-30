@@ -11,7 +11,7 @@ test: test_current test_85
 
 test_current: builder
 	rm -f Cargo.lock
-	$(DOCKER_RUN) ${TAG} cargo test
+	$(DOCKER_RUN) ${TAG} cargo test --all-features
 
 test_85: builder_85
 	rm -f Cargo.lock

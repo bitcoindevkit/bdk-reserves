@@ -1,10 +1,11 @@
 mod regtestenv;
+
 use bdk_reserves::reserves::*;
 use bdk_wallet::bitcoin::Network;
 use bdk_wallet::bitcoin::key::{PrivateKey, PublicKey};
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::bitcoin::secp256k1::Secp256k1;
-use bdk_wallet::{KeychainKind, SignOptions, Wallet};
+use bdk_wallet::{KeychainKind, Wallet};
 use regtestenv::RegTestEnv;
 use rstest::rstest;
 
@@ -18,7 +19,7 @@ fn construct_multisig_wallet(
     signer: &PrivateKey,
     pubkeys: &[PublicKey],
     script_type: &MultisigType,
-) -> Result<Wallet, ProofError> {
+) -> Result<(Wallet, String), ProofError> {
     let secp = Secp256k1::new();
     let pub_derived = signer.public_key(&secp);
 
@@ -42,11 +43,11 @@ fn construct_multisig_wallet(
         desc
     }) + &postfix;
 
-    let wallet = Wallet::create_single(desc)
+    let wallet = Wallet::create_single(desc.clone())
         .network(Network::Regtest)
         .create_wallet_no_persist()?;
 
-    Ok(wallet)
+    Ok((wallet, desc))
 }
 
 #[rstest]
@@ -75,10 +76,11 @@ fn test_proof_multisig(
     ];
     pubkeys.sort_by_key(|item| item.to_string());
 
-    let mut wallet0 = construct_multisig_wallet(&signer1, &pubkeys, &script_type)?;
-    let mut wallet1 = construct_multisig_wallet(&signer2, &pubkeys, &script_type)?;
-    let mut wallet2 = construct_multisig_wallet(&signer3, &pubkeys, &script_type)?;
+    let (mut wallet0, descriptor0) = construct_multisig_wallet(&signer1, &pubkeys, &script_type)?;
+    let (mut wallet1, descriptor1) = construct_multisig_wallet(&signer2, &pubkeys, &script_type)?;
+    let (mut wallet2, descriptor2) = construct_multisig_wallet(&signer3, &pubkeys, &script_type)?;
     let mut wallets = [&mut wallet0, &mut wallet1, &mut wallet2];
+    let descriptors: [&str; 3] = [&descriptor0, &descriptor1, &descriptor2];
 
     wallets
         .iter_mut()
@@ -98,7 +100,7 @@ fn test_proof_multisig(
         });
 
     let regtestenv = RegTestEnv::new();
-    regtestenv.generate(&mut wallets);
+    regtestenv.generate(&mut wallets, &descriptors);
 
     wallets.iter().enumerate().for_each(|(i, wallet)| {
         let balance = wallet.balance();
@@ -130,18 +132,11 @@ fn test_proof_multisig(
         })
     };
 
-    let signopts = SignOptions {
-        trust_witness_utxo: true,
-        //remove_partial_sigs: false,
-        ..Default::default()
-    };
-    #[allow(deprecated)]
-    let finalized = wallets[0].sign(&mut psbt, signopts.clone())?;
+    let finalized = regtestenv::common::sign_psbt(wallets[0], descriptors[0], &mut psbt);
     assert_eq!(count_signatures(&psbt), (num_inp - 1, 1, 0));
     assert!(!finalized);
 
-    #[allow(deprecated)]
-    let finalized = wallets[1].sign(&mut psbt, signopts.clone())?;
+    let finalized = regtestenv::common::sign_psbt(wallets[1], descriptors[1], &mut psbt);
     assert_eq!(
         count_signatures(&psbt),
         (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)
@@ -149,15 +144,14 @@ fn test_proof_multisig(
     assert!(finalized);
 
     // 2 signatures are enough. Just checking what happens...
-    #[allow(deprecated)]
-    let finalized = wallets[2].sign(&mut psbt, signopts.clone())?;
+    let finalized = regtestenv::common::sign_psbt(wallets[2], descriptors[2], &mut psbt);
     assert_eq!(
         count_signatures(&psbt),
         (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)
     );
     assert!(finalized);
 
-    let finalized = wallets[0].finalize_psbt(&mut psbt, signopts)?;
+    let finalized = wallets[0].finalize_psbt(&mut psbt).unwrap();
     assert_eq!(
         count_signatures(&psbt),
         (0, num_inp.pow(count_mult.0), (num_inp - 1) * count_mult.1)

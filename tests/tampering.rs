@@ -1,5 +1,6 @@
+mod common;
+
 use bdk_reserves::reserves::*;
-use bdk_wallet::SignOptions;
 use bdk_wallet::bitcoin::Amount;
 use bdk_wallet::test_utils::get_funded_wallet_single;
 
@@ -13,12 +14,7 @@ fn tampered_proof_message() {
     let message_alice = "This belongs to Alice.";
     let mut psbt_alice = wallet.create_proof(message_alice).unwrap();
 
-    let signopt = SignOptions {
-        trust_witness_utxo: true,
-        ..Default::default()
-    };
-    #[allow(deprecated)]
-    let _finalized = wallet.sign(&mut psbt_alice, signopt).unwrap();
+    let _finalized = common::sign_psbt(&wallet, descriptor, &mut psbt_alice);
 
     let spendable = wallet
         .verify_proof(&psbt_alice, message_alice, None)
@@ -48,17 +44,10 @@ fn tampered_proof_miner_fee() {
     let message = "This belongs to Alice.";
     let mut psbt = wallet.create_proof(message).unwrap();
 
-    let signopt = SignOptions {
-        trust_witness_utxo: true,
-        allow_all_sighashes: true,
-        ..Default::default()
-    };
-
     // reduce the output value to grant a miner fee
     psbt.unsigned_tx.output[0].value -= Amount::from_sat(100);
 
-    #[allow(deprecated)]
-    let _finalized = wallet.sign(&mut psbt, signopt).unwrap();
+    let _finalized = common::sign_psbt(&wallet, descriptor, &mut psbt);
 
     let _spendable = wallet.verify_proof(&psbt, message, None).unwrap();
 }

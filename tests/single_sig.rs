@@ -1,5 +1,6 @@
+mod common;
+
 use bdk_reserves::reserves::*;
-use bdk_wallet::SignOptions;
 use bdk_wallet::bitcoin::psbt::Psbt;
 use bdk_wallet::test_utils::get_funded_wallet_single;
 use rstest::rstest;
@@ -21,15 +22,7 @@ fn test_proof_singlesig(#[case] descriptor: &'static str) -> Result<(), ProofErr
         num_inp
     );
 
-    #[allow(deprecated)]
-    let finalized = wallet.sign(
-        &mut psbt,
-        SignOptions {
-            trust_witness_utxo: true,
-            //remove_partial_sigs: false,
-            ..Default::default()
-        },
-    )?;
+    let finalized = common::sign_psbt(&wallet, descriptor, &mut psbt);
 
     // returns a tuple with the counts of (partial_sigs, final_script_sig, final_script_witness)
     let count_signatures = |psbt: &Psbt| {
