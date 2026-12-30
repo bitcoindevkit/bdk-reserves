@@ -408,7 +408,7 @@ async fn verify_prevouts(psbt: &Psbt, url: &str) -> Result<OutpointsHeight, Proo
     let mut utxos = Vec::<(OutPoint, TxOut)>::new();
     let mut unspent_height = current_height;
 
-    for (txin, inp) in psbt.unsigned_tx.input.iter().zip(psbt.inputs.iter()) {
+    for txin in psbt.unsigned_tx.input.iter().skip(1) {
         let ostat = client
             .get_output_status(&txin.previous_output.txid, txin.previous_output.vout.into())
             .await
@@ -425,9 +425,19 @@ async fn verify_prevouts(psbt: &Psbt, url: &str) -> Result<OutpointsHeight, Proo
         }
 
         let op = txin.previous_output;
-        if let Some(wutxo) = &inp.witness_utxo {
-            utxos.push((op, wutxo.clone()));
+        let prev_tx = client
+            .get_tx_no_opt(&op.txid)
+            .await
+            .map_err(|_| ProofError::EsploraError)?;
+        if prev_tx.compute_txid() != op.txid {
+            return Err(ProofError::EsploraError);
         }
+        let prevout = prev_tx
+            .output
+            .get(usize::try_from(op.vout).map_err(|_| ProofError::EsploraError)?)
+            .ok_or(ProofError::EsploraError)?
+            .clone();
+        utxos.push((op, prevout));
     }
 
     let blockinfo = &client
