@@ -1,9 +1,11 @@
 use bdk_reserves::reserves::*;
 use bdk_wallet::SignOptions;
 use bdk_wallet::bitcoin::blockdata::script::{
-    ScriptBuf, witness_program::WitnessProgram, witness_version::WitnessVersion,
+    Builder, PushBytesBuf, ScriptBuf, witness_program::WitnessProgram,
+    witness_version::WitnessVersion,
 };
-use bdk_wallet::bitcoin::{Amount, OutPoint, TxOut, Witness, psbt::Psbt};
+use bdk_wallet::bitcoin::hashes::Hash;
+use bdk_wallet::bitcoin::{Amount, OutPoint, ScriptHash, TxOut, Witness, psbt::Psbt};
 use bdk_wallet::test_utils::get_funded_wallet_single;
 use rstest::rstest;
 use std::str::FromStr;
@@ -76,8 +78,7 @@ fn test_proof_singlesig(
         psbt.inputs[1].final_script_witness = Some(invalid_witness);
 
         let resp = wallet.verify_proof(&psbt, message, None);
-        let _exp_err = ProofError::SignatureValidation(0, "".into());
-        assert!(matches!(resp, Err(_exp_err)));
+        assert!(matches!(resp, Err(ProofError::SignatureValidation(_, _))));
     } else {
         assert!(matches!(resp, Err(ProofError::SignatureValidation(_, _))));
     }
@@ -128,4 +129,50 @@ fn test_proof_future_witness_programs(
     }
 
     Ok(())
+}
+
+#[test]
+fn test_proof_p2sh_wrapped_future_witness_program() {
+    let (mut wallet, funding_txid) =
+        get_funded_wallet_single("wpkh(cVpPVruEDdmutPzisEsYvtST1usBR3ntr8pXSyt6D2YYqXRyPcFW)");
+    let message = "This belongs to me.";
+    let mut psbt = wallet.create_proof(message).unwrap();
+
+    let outpoint = OutPoint::new(funding_txid, 1);
+    let redeem_script = ScriptBuf::new_witness_program(
+        &WitnessProgram::new(WitnessVersion::V1, &[0; 32]).expect("valid witness program"),
+    );
+    let witness_utxo = TxOut {
+        value: Amount::from_sat(50_000),
+        script_pubkey: ScriptBuf::new_p2sh(&ScriptHash::hash(redeem_script.as_bytes())),
+    };
+    psbt.unsigned_tx.input[1].previous_output = outpoint;
+    psbt.inputs[1].witness_utxo = Some(witness_utxo.clone());
+    psbt.inputs[1].redeem_script = None;
+    psbt.inputs[1].final_script_sig = Some(
+        Builder::new()
+            .push_slice(
+                PushBytesBuf::try_from(redeem_script.as_bytes().to_vec())
+                    .expect("redeem script fits in pushdata"),
+            )
+            .into_script(),
+    );
+    psbt.inputs[1].final_script_witness = Some(Witness::default());
+
+    let result = verify_proof(&psbt, message, vec![(outpoint, witness_utxo.clone())]);
+    assert!(matches!(
+        result,
+        Err(ProofError::SignatureValidation(1, ref error))
+            if error == "unsupported witness version"
+    ));
+
+    psbt.inputs[1].redeem_script = Some(ScriptBuf::new_witness_program(
+        &WitnessProgram::new(WitnessVersion::V0, &[0; 20]).expect("valid witness program"),
+    ));
+    let result = verify_proof(&psbt, message, vec![(outpoint, witness_utxo)]);
+    assert!(matches!(
+        result,
+        Err(ProofError::SignatureValidation(1, ref error))
+            if error == "unsupported witness version"
+    ));
 }

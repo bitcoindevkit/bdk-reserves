@@ -20,7 +20,7 @@
 
 use bdk_wallet::bitcoin::blockdata::opcodes;
 use bdk_wallet::bitcoin::blockdata::script::{
-    Builder, Script, ScriptBuf, witness_version::WitnessVersion,
+    Builder, Instruction, Script, ScriptBuf, witness_version::WitnessVersion,
 };
 use bdk_wallet::bitcoin::blockdata::transaction::{OutPoint, TxIn, TxOut};
 use bdk_wallet::bitcoin::consensus::encode::serialize;
@@ -264,21 +264,37 @@ pub fn verify_proof(
     }
 
     // The consensus check below lacks the spent outputs required to validate Taproot.
-    if let Some(i) = tx.input.iter().enumerate().skip(1).find_map(|(i, inp)| {
+    if let Some(i) = tx.input.iter().enumerate().skip(1).find_map(|(i, tx_in)| {
         let (_, txout) = outpoints
             .iter()
-            .find(|(outpoint, _)| outpoint == &inp.previous_output)?;
+            .find(|(outpoint, _)| outpoint == &tx_in.previous_output)?;
 
-        let witness_version = txout.script_pubkey.witness_version().or_else(|| {
+        let script_sig_witness_version = if txout.script_pubkey.is_p2sh() {
+            tx_in
+                .script_sig
+                .instructions()
+                .last()
+                .and_then(|instruction| match instruction.ok()? {
+                    Instruction::PushBytes(push_bytes) => {
+                        Script::from_bytes(push_bytes.as_bytes()).witness_version()
+                    }
+                    Instruction::Op(_) => None,
+                })
+        } else {
+            None
+        };
+        [
+            txout.script_pubkey.witness_version(),
             psbt.inputs[i]
                 .redeem_script
                 .as_ref()
-                .and_then(|script| script.witness_version())
-        });
-
-        witness_version
-            .is_some_and(|version| version >= WitnessVersion::V1)
-            .then_some(i)
+                .and_then(|script| script.witness_version()),
+            script_sig_witness_version,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|version| version >= WitnessVersion::V1)
+        .then_some(i)
     }) {
         return Err(ProofError::SignatureValidation(
             i,
