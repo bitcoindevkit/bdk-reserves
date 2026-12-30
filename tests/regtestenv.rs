@@ -1,7 +1,10 @@
+#[path = "common.rs"]
+pub mod common;
+
 use bdk_electrum::electrum_client::Client;
 use bdk_electrum::{BdkElectrumClient, electrum_client};
 use bdk_wallet::bitcoin::{Amount, FeeRate};
-use bdk_wallet::{KeychainKind, SignOptions, Wallet};
+use bdk_wallet::{KeychainKind, Wallet};
 use electrsd::ElectrsD;
 use electrsd::bitcoind::BitcoinD;
 use electrsd::bitcoind::client::bitcoin::{Address, Network};
@@ -42,7 +45,8 @@ impl RegTestEnv {
     }
 
     /// generates a couple of blocks to have some coins to test with
-    pub fn generate(&self, wallets: &mut [&mut Wallet]) {
+    pub fn generate(&self, wallets: &mut [&mut Wallet], descriptors: &[&str]) {
+        assert_eq!(wallets.len(), descriptors.len());
         let addr2 = wallets[0].peek_address(KeychainKind::External, 1);
         let addr1 = wallets[0].peek_address(KeychainKind::External, 0);
         const MY_FOREIGN_ADDR: &str = "mpSFfNURcFTz2yJxBzRY9NhnozxeJ2AUC8";
@@ -82,13 +86,10 @@ impl RegTestEnv {
             .add_recipient(addr1.address.script_pubkey(), Amount::from_sat(1_000_000))
             .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
         let mut psbt = builder.finish().unwrap();
-        let signopts = SignOptions {
-            ..Default::default()
-        };
-        #[allow(deprecated)]
         let finalized = wallets
             .iter_mut()
-            .any(|wallet| wallet.sign(&mut psbt, signopts.clone()).unwrap());
+            .zip(descriptors)
+            .any(|(wallet, descriptor)| common::sign_psbt(wallet, descriptor, &mut psbt));
         assert!(finalized);
         client
             .transaction_broadcast(&psbt.extract_tx().unwrap())

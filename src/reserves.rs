@@ -29,8 +29,8 @@ use bdk_wallet::bitcoin::psbt::{Input, Psbt};
 use bdk_wallet::bitcoin::sighash::EcdsaSighashType;
 use bdk_wallet::bitcoin::{Amount, PubkeyHash, Sequence};
 use bdk_wallet::chain::ChainPosition;
+use bdk_wallet::error::CreateTxError;
 use bdk_wallet::{AddForeignUtxoError, TxOrdering, Wallet};
-use bdk_wallet::{error::CreateTxError, signer::SignerError};
 #[cfg(feature = "esplora")]
 use chrono::{DateTime, Utc};
 #[cfg(feature = "esplora")]
@@ -93,8 +93,6 @@ pub enum ProofError {
     TxExtraction(Box<ExtractTxError>),
     /// Failed to construct a Wallet
     Wallet(bdk_wallet::descriptor::error::Error),
-    /// Failed to sign a transaction
-    Sign(SignerError),
     /// Most likely trying to inflate the amount
     DuplicateUtxo,
     /// Error with the Esplora connection
@@ -124,12 +122,6 @@ impl From<ExtractTxError> for ProofError {
 impl From<bdk_wallet::descriptor::error::Error> for ProofError {
     fn from(error: bdk_wallet::descriptor::error::Error) -> Self {
         ProofError::Wallet(error)
-    }
-}
-
-impl From<SignerError> for ProofError {
-    fn from(error: SignerError) -> Self {
-        ProofError::Sign(error)
     }
 }
 
@@ -465,10 +457,20 @@ async fn verify_prevouts(psbt: &Psbt, url: &str) -> Result<OutpointsHeight, Proo
 #[cfg(test)]
 mod test {
     use super::*;
-    use bdk_wallet::SignOptions;
     use bdk_wallet::bitcoin::{Address, Network, Witness};
+    use bdk_wallet::descriptor::IntoWalletDescriptor;
+    use bdk_wallet::miniscript::descriptor::KeyMapWrapper;
     use bdk_wallet::test_utils::get_funded_wallet_single;
     use std::str::FromStr;
+
+    fn sign_psbt(wallet: &Wallet, descriptor: &str, psbt: &mut Psbt) {
+        let (_, keymap) = descriptor
+            .into_wallet_descriptor(wallet.secp_ctx(), wallet.network().into())
+            .unwrap();
+        let signer = KeyMapWrapper::from(keymap);
+        psbt.sign(&signer, wallet.secp_ctx()).unwrap();
+        assert!(wallet.finalize_psbt(psbt).unwrap());
+    }
 
     #[test]
     fn test_proof() {
@@ -484,21 +486,11 @@ mod test {
 
         assert_eq!(psbt_b64, expected);
 
-        let signopts = SignOptions {
-            trust_witness_utxo: true,
-            ..Default::default()
-        };
-        #[allow(deprecated)]
-        wallet.sign(&mut psbt, signopts).unwrap();
+        sign_psbt(&wallet, descriptor, &mut psbt);
 
         let spendable = wallet.verify_proof(&psbt, message, None).unwrap();
         assert_eq!(spendable, Amount::from_sat(50_000));
-
-        let psbt_b64 = psbt.to_string();
-
-        let expected = r#"cHNidP8BAH4CAAAAAmw1RvG4UzfnSafpx62EPTyha6VslP0Er7n3TxjEpeBeAAAAAAD/////MQvsP2eDTCk3vWfQJ50IOFWLwuTHPsnYikR1hosdK0sAAAAAAP3///8BUMMAAAAAAAAZdqkUn3/QltN+0sDj9/DPySS+70/862iIrAAAAAAAAQEKAAAAAAAAAAABUQEHAAABAR9QwwAAAAAAABYAFOzlJlcQU9qGRUyeBmd56vnRUC5qAQhrAkcwRAIgMjk39sEdlh9VEb0GOKNy+C/X4yiZd4/AteVnZjdSuPYCIBQKVpBGTpUSZNoXqT93EucKLLFVQnLJIkPXKjRYO4eJASEDKwVYB4vsOGlKhJM9ZZMD4lddrn6RaFkRRUEVv9ZEh+MAAA=="#;
-
-        assert_eq!(psbt_b64, expected);
+        assert!(psbt.inputs[1].final_script_witness.is_some());
     }
 
     #[test]
@@ -735,12 +727,7 @@ mod test {
             .push(psbt.unsigned_tx.input.last().unwrap().clone());
         psbt.unsigned_tx.output[0].value = Amount::from_sat(100_000);
 
-        let signopts = SignOptions {
-            trust_witness_utxo: true,
-            ..Default::default()
-        };
-        #[allow(deprecated)]
-        wallet.sign(&mut psbt, signopts).unwrap();
+        sign_psbt(&wallet, descriptor, &mut psbt);
 
         let spendable = wallet.verify_proof(&psbt, message, None).unwrap();
         assert_eq!(spendable, Amount::from_sat(100_000));

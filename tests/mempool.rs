@@ -3,18 +3,18 @@ use bdk_electrum::electrum_client::{Client, ElectrumApi};
 use bdk_electrum::{BdkElectrumClient, electrum_client};
 use bdk_reserves::reserves::*;
 use bdk_wallet::bitcoin::{Amount, FeeRate, Network};
-use bdk_wallet::{KeychainKind, SignOptions, Wallet};
+use bdk_wallet::{KeychainKind, Wallet};
 use regtestenv::RegTestEnv;
 
 #[test]
 fn unconfirmed() -> Result<(), ProofError> {
-    let mut wallet =
-        Wallet::create_single("wpkh(cTTgG6x13nQjAeECaCaDrjrUdcjReZBGspcmNavsnSRyXq7zXT7r)")
-            .network(Network::Regtest)
-            .create_wallet_no_persist()?;
+    let descriptor = "wpkh(cTTgG6x13nQjAeECaCaDrjrUdcjReZBGspcmNavsnSRyXq7zXT7r)";
+    let mut wallet = Wallet::create_single(descriptor)
+        .network(Network::Regtest)
+        .create_wallet_no_persist()?;
 
     let regtestenv = RegTestEnv::new();
-    regtestenv.generate(&mut [&mut wallet]);
+    regtestenv.generate(&mut [&mut wallet], &[descriptor]);
 
     let client: BdkElectrumClient<Client> =
         BdkElectrumClient::new(electrum_client::Client::new(regtestenv.electrum_url()).unwrap());
@@ -37,12 +37,7 @@ fn unconfirmed() -> Result<(), ProofError> {
         .add_recipient(addr.script_pubkey(), Amount::from_sat(1_000))
         .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
     let mut psbt = builder.finish().unwrap();
-    let signopts = SignOptions {
-        trust_witness_utxo: true,
-        ..Default::default()
-    };
-    #[allow(deprecated)]
-    let finalized = wallet.sign(&mut psbt, signopts.clone())?;
+    let finalized = regtestenv::common::sign_psbt(&wallet, descriptor, &mut psbt);
     assert!(finalized);
     client
         .transaction_broadcast(&psbt.extract_tx().unwrap())
@@ -54,8 +49,7 @@ fn unconfirmed() -> Result<(), ProofError> {
 
     let message = "This belongs to me.";
     let mut psbt = wallet.create_proof(message)?;
-    #[allow(deprecated)]
-    let finalized = wallet.sign(&mut psbt, signopts)?;
+    let finalized = regtestenv::common::sign_psbt(&wallet, descriptor, &mut psbt);
     assert!(finalized);
 
     let spendable = wallet.verify_proof(&psbt, message, None)?;
@@ -73,14 +67,14 @@ fn unconfirmed() -> Result<(), ProofError> {
 #[test]
 #[should_panic(expected = "NonSpendableInput")]
 fn confirmed() {
-    let mut wallet =
-        Wallet::create_single("wpkh(cTTgG6x13nQjAeECaCaDrjrUdcjReZBGspcmNavsnSRyXq7zXT7r)")
-            .network(Network::Regtest)
-            .create_wallet_no_persist()
-            .unwrap();
+    let descriptor = "wpkh(cTTgG6x13nQjAeECaCaDrjrUdcjReZBGspcmNavsnSRyXq7zXT7r)";
+    let mut wallet = Wallet::create_single(descriptor)
+        .network(Network::Regtest)
+        .create_wallet_no_persist()
+        .unwrap();
 
     let regtestenv = RegTestEnv::new();
-    regtestenv.generate(&mut [&mut wallet]);
+    regtestenv.generate(&mut [&mut wallet], &[descriptor]);
 
     let client: BdkElectrumClient<Client> =
         BdkElectrumClient::new(electrum_client::Client::new(regtestenv.electrum_url()).unwrap());
@@ -103,12 +97,7 @@ fn confirmed() {
         .add_recipient(addr.script_pubkey(), Amount::from_sat(1_000))
         .fee_rate(FeeRate::from_sat_per_vb(2).unwrap());
     let mut psbt = builder.finish().unwrap();
-    let signopts = SignOptions {
-        trust_witness_utxo: true,
-        ..Default::default()
-    };
-    #[allow(deprecated)]
-    let finalized = wallet.sign(&mut psbt, signopts.clone()).unwrap();
+    let finalized = regtestenv::common::sign_psbt(&wallet, descriptor, &mut psbt);
     assert!(finalized);
     client
         .transaction_broadcast(&psbt.extract_tx().unwrap())
@@ -120,8 +109,7 @@ fn confirmed() {
 
     let message = "This belongs to me.";
     let mut psbt = wallet.create_proof(message).unwrap();
-    #[allow(deprecated)]
-    let finalized = wallet.sign(&mut psbt, signopts).unwrap();
+    let finalized = regtestenv::common::sign_psbt(&wallet, descriptor, &mut psbt);
     assert!(finalized);
 
     const CONFIRMATIONS: usize = 2;
