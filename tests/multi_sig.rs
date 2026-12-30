@@ -60,16 +60,15 @@ fn construct_multisig_wallet(
 #[case::p2wsh_multisig(
     MultisigType::Wsh,
     Some("bcrt1qnmhmxkaqqz4lrruhew5mk6zqr0ezstn3stj6c3r2my6hgkescm0s9g276e"),
-    (0, 0, 1), true
+    (0, 0, 1)
 )]
-#[case::p2sh_p2wsh_multisig(MultisigType::ShWsh, Some("2NDTiUegP4NwKMnxXm6KdCL1B1WHamhZHC1"), (0, 1, 1), true)]
-#[case::p2sh_multisig(MultisigType::P2sh, Some("2N7yrzYXgQzNQQuHNTjcP3iwpzFVsqe6non"), (0, 1, 0), true)]
-#[case::p2tr_tapscript_multisig(MultisigType::Taproot, None, (0, 0, 1), false)]
+#[case::p2sh_p2wsh_multisig(MultisigType::ShWsh, Some("2NDTiUegP4NwKMnxXm6KdCL1B1WHamhZHC1"), (0, 1, 1))]
+#[case::p2sh_multisig(MultisigType::P2sh, Some("2N7yrzYXgQzNQQuHNTjcP3iwpzFVsqe6non"), (0, 1, 0))]
+#[case::p2tr_tapscript_multisig(MultisigType::Taproot, None, (0, 0, 1))]
 fn test_proof_multisig(
     #[case] script_type: MultisigType,
     #[case] expected_address: Option<&'static str>,
     #[case] expected_spend_input_signature_counts: (usize, usize, usize),
-    #[case] supported: bool,
 ) -> Result<(), ProofError> {
     let signer1 =
         PrivateKey::from_wif("cQCi6JdidZN5HeiHhjE7zZAJ1XJrZbj6MmpVPx8Ri3Kc8UjPgfbn").unwrap();
@@ -182,19 +181,14 @@ fn test_proof_multisig(
     assert_eq!(count_signatures(&psbt), expected_signature_counts);
     assert!(finalized);
 
-    let resp = wallets[0].verify_proof(&psbt, message, None);
-    if supported {
-        let spendable = resp?;
-        let balance = wallets[0].balance();
-        assert!(
-            spendable <= balance.confirmed,
-            "spendable ({}) <= balance.confirmed ({})",
-            spendable,
-            balance.confirmed,
-        );
-    } else {
-        assert!(matches!(resp, Err(ProofError::SignatureValidation(_, _))));
-    }
+    let spendable = wallets[0].verify_proof(&psbt, message, None)?;
+    let balance = wallets[0].balance();
+    assert!(
+        spendable <= balance.confirmed,
+        "spendable ({}) <= balance.confirmed ({})",
+        spendable,
+        balance.confirmed,
+    );
 
     Ok(())
 }
